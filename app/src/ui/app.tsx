@@ -1913,6 +1913,7 @@ export class App extends React.Component<IAppProps, IAppState> {
             dispatcher={this.props.dispatcher}
             initialPath={popup.path}
             isTopMost={isTopMost}
+            accounts={this.state.accounts}
           />
         )
       case PopupType.CloneRepository:
@@ -4330,6 +4331,10 @@ export class App extends React.Component<IAppProps, IAppState> {
       login
     )
     if (userContributions === null) {
+      return
+    }
+
+    if (userContributions.length === 0) {
       // This will prevent unnecessary release note retrieval on every time the
       // app is opened for a non-contributor.
       updateLastThankYou(
