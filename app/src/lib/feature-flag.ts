@@ -97,6 +97,14 @@ export function enablePullRequestQuickView(): boolean {
   return enableDevelopmentFeatures()
 }
 
+/**
+ * Should we enable the pull-request toolbar/dropdown and Watch and fix
+ * (Agent Merge)?
+ */
+export function enablePullRequestActions(): boolean {
+  return enableDevelopmentFeatures()
+}
+
 /** Should we support image previews for dds files? */
 export function enableImagePreviewsForDDSFiles(): boolean {
   return enableBetaFeatures()
