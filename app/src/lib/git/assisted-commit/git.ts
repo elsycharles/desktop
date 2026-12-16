@@ -1,13 +1,17 @@
+import { createHash } from 'crypto'
 import { Stats, lstatSync } from 'fs'
 import { exec } from 'dugite'
+import { tmpdir } from 'os'
 import { getManagedCommitEnvironment } from '../../managed-commit-identity'
 import {
   lstat,
   mkdir,
+  mkdtemp,
   readFile,
   readlink,
   realpath,
   rename,
+  rm,
   unlink,
   writeFile,
 } from 'fs/promises'
@@ -79,7 +83,8 @@ export async function readHead(
   if (headState !== null && !headState.isFile()) {
     throw new AssistedCommitError(
       'unsafe-selection',
-      'Assisted commits require a regular HEAD file; symlink HEAD is not supported'
+      'Assisted commits require a regular HEAD file; symlink HEAD is not supported',
+      { diagnostic: 'repo-or-config' }
     )
   }
   const symbolic = await git(
@@ -94,7 +99,8 @@ export async function readHead(
     if (!ref.startsWith('refs/heads/')) {
       throw new AssistedCommitError(
         'unsafe-selection',
-        'Assisted commits require a branch or a detached commit'
+        'Assisted commits require a branch or a detached commit',
+        { diagnostic: 'repo-or-config' }
       )
     }
     const alias = await git(
@@ -106,7 +112,8 @@ export async function readHead(
     if (alias.exitCode === 0) {
       throw new AssistedCommitError(
         'unsafe-selection',
-        'Assisted commits do not support symbolic branch aliases'
+        'Assisted commits do not support symbolic branch aliases',
+        { diagnostic: 'repo-or-config' }
       )
     }
   }
@@ -120,13 +127,15 @@ export async function readHead(
   if (sha !== null && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) {
     throw new AssistedCommitError(
       'unsafe-selection',
-      'HEAD is not a full object ID'
+      'HEAD is not a full object ID',
+      { diagnostic: 'repo-or-config' }
     )
   }
   if (ref === null && sha === null) {
     throw new AssistedCommitError(
       'unsafe-selection',
-      'An unborn detached HEAD cannot be committed'
+      'An unborn detached HEAD cannot be committed',
+      { diagnostic: 'repo-or-config' }
     )
   }
   return Object.freeze({ ref, sha })
@@ -150,6 +159,17 @@ export async function readIndexState(path: string): Promise<IIndexState> {
   }
 }
 
+/**
+ * Semantic Git index flag bits that affect staged behavior rather than stat cache:
+ * `CE_VALID` (0x8000), `CE_STAGEMASK` (0x3000), `CE_INTENT_TO_ADD` (0x20000000),
+ * and `CE_SKIP_WORKTREE` (0x40000000).
+ */
+const semanticIndexFlagsMask = 0x6000b000
+
+const indexLockRetryTimeoutMs = 1000
+
+const semanticIndexSignatureCache = new WeakMap<Buffer, Map<string, string>>()
+
 export function indexStatesEqual(a: IIndexState, b: IIndexState): boolean {
   return (
     (a.bytes === null
@@ -159,11 +179,259 @@ export function indexStatesEqual(a: IIndexState, b: IIndexState): boolean {
   )
 }
 
+function hashSemanticIndexEntries(
+  stageDebugStdout: Buffer,
+  resolveUndoStdout: Buffer
+): string | null {
+  const hash = createHash('sha256')
+  let offset = 0
+  while (offset < stageDebugStdout.length) {
+    const nulIndex = stageDebugStdout.indexOf(0, offset)
+    if (nulIndex === -1) {
+      return null
+    }
+    const headerBytes = stageDebugStdout.subarray(offset, nulIndex)
+    const flagsLineStart = stageDebugStdout.indexOf('\tflags: ', nulIndex + 1)
+    if (flagsLineStart === -1) {
+      return null
+    }
+    const flagsValueStart = flagsLineStart + '\tflags: '.length
+    const flagsLineEnd = stageDebugStdout.indexOf(0x0a, flagsValueStart)
+    if (flagsLineEnd === -1) {
+      return null
+    }
+    const flagsText = stageDebugStdout
+      .subarray(flagsValueStart, flagsLineEnd)
+      .toString('utf8')
+      .trim()
+    if (!/^[0-9a-f]+$/i.test(flagsText)) {
+      return null
+    }
+    const semanticFlags =
+      (parseInt(flagsText, 16) & semanticIndexFlagsMask) >>> 0
+    hash.update(headerBytes)
+    hash.update(`\0${semanticFlags.toString(16)}\n`)
+    offset = flagsLineEnd + 1
+  }
+  hash.update('\0resolve-undo\0')
+  hash.update(resolveUndoStdout)
+  return hash.digest('hex')
+}
+
+async function readSemanticIndexSignature(
+  repositoryPath: string,
+  indexPath: string
+): Promise<string | null> {
+  const env = {
+    ...getLocalGitEnvironment(),
+    GIT_INDEX_FILE: indexPath,
+  }
+  const [stageResult, resolveUndoResult] = await Promise.all([
+    exec(
+      [
+        '--no-optional-locks',
+        '-c',
+        'core.fsmonitor=false',
+        'ls-files',
+        '--stage',
+        '--debug',
+        '-z',
+      ],
+      repositoryPath,
+      { env, encoding: 'buffer' }
+    ),
+    exec(
+      [
+        '--no-optional-locks',
+        '-c',
+        'core.fsmonitor=false',
+        'ls-files',
+        '--resolve-undo',
+        '-z',
+      ],
+      repositoryPath,
+      { env, encoding: 'buffer' }
+    ),
+  ])
+  if (stageResult.exitCode !== 0 || resolveUndoResult.exitCode !== 0) {
+    return null
+  }
+  return hashSemanticIndexEntries(stageResult.stdout, resolveUndoResult.stdout)
+}
+
+function getCachedSemanticIndexSignature(
+  bytes: Buffer,
+  repositoryPath: string
+): string | undefined {
+  return semanticIndexSignatureCache.get(bytes)?.get(repositoryPath)
+}
+
+function setCachedSemanticIndexSignature(
+  bytes: Buffer,
+  repositoryPath: string,
+  signature: string
+): void {
+  let byRepo = semanticIndexSignatureCache.get(bytes)
+  if (byRepo === undefined) {
+    byRepo = new Map<string, string>()
+    semanticIndexSignatureCache.set(bytes, byRepo)
+  }
+  byRepo.set(repositoryPath, signature)
+}
+
+function isAllZero(buffer: Buffer): boolean {
+  for (let i = 0; i < buffer.length; i++) {
+    if (buffer[i] !== 0) {
+      return false
+    }
+  }
+  return true
+}
+
+function hasValidGitIndexChecksum(bytes: Buffer): boolean {
+  if (bytes.length < 32 || bytes.subarray(0, 4).toString('ascii') !== 'DIRC') {
+    return false
+  }
+  const sha1Trailer = bytes.subarray(bytes.length - 20)
+  if (
+    createHash('sha1')
+      .update(bytes.subarray(0, bytes.length - 20))
+      .digest()
+      .equals(sha1Trailer) ||
+    isAllZero(sha1Trailer)
+  ) {
+    return true
+  }
+  if (bytes.length >= 44) {
+    const sha256Trailer = bytes.subarray(bytes.length - 32)
+    if (
+      createHash('sha256')
+        .update(bytes.subarray(0, bytes.length - 32))
+        .digest()
+        .equals(sha256Trailer) ||
+      isAllZero(sha256Trailer)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Compare two index snapshots, ignoring stat-cache-only rewrites (e.g. external
+ * `git status` refreshing mtime/ctime/ino metadata without changing staged entries
+ * or resolve-undo records). Fails closed (`false`) if either index cannot be
+ * parsed cleanly by Git or has an invalid index checksum.
+ */
+export async function indexStatesEquivalent(
+  data: IAssistedCommitData,
+  a: IIndexState,
+  b: IIndexState
+): Promise<boolean> {
+  if (indexStatesEqual(a, b)) {
+    return true
+  }
+  if (
+    a.bytes === null ||
+    b.bytes === null ||
+    a.mode !== b.mode ||
+    !hasValidGitIndexChecksum(a.bytes) ||
+    !hasValidGitIndexChecksum(b.bytes)
+  ) {
+    return false
+  }
+  const repoPath = data.snapshot.repositoryPath
+  const cachedA = getCachedSemanticIndexSignature(a.bytes, repoPath)
+  const cachedB = getCachedSemanticIndexSignature(b.bytes, repoPath)
+  if (cachedA !== undefined && cachedB !== undefined) {
+    return cachedA === cachedB
+  }
+  const dir = await mkdtemp(
+    join(tmpdir(), 'github-desktop-assisted-commit-index-')
+  )
+  try {
+    const compute = async (
+      bytes: Buffer,
+      filename: string,
+      cached: string | undefined
+    ): Promise<string | null> => {
+      if (cached !== undefined) {
+        return cached
+      }
+      const target = join(dir, filename)
+      await writeFile(target, bytes)
+      const signature = await readSemanticIndexSignature(repoPath, target)
+      if (signature !== null) {
+        setCachedSemanticIndexSignature(bytes, repoPath, signature)
+      }
+      return signature
+    }
+    const [sigA, sigB] = await Promise.all([
+      compute(a.bytes, 'index-a', cachedA),
+      compute(b.bytes, 'index-b', cachedB),
+    ])
+    return sigA !== null && sigB !== null && sigA === sigB
+  } finally {
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 3,
+      retryDelay: 50,
+    }).catch(error => {
+      log.warn(
+        'Failed to remove assisted commit index comparison directory',
+        error
+      )
+    })
+  }
+}
+
+/**
+ * Materialize a copied index seed into a standalone (non-split) index in the
+ * source repository context so isolated `privateGit` commands can read it
+ * without requiring `sharedindex.<oid>` in the private Git directory.
+ *
+ * Returns `true` when the seed is ready for `read-tree --reset`, or `false` if
+ * materialization failed (for example, if a referenced shared index file is no
+ * longer present), allowing the caller to fall back to an unseeded `read-tree`.
+ */
+export async function materializeIndexSeed(
+  data: IAssistedCommitData,
+  targetIndexPath: string
+): Promise<boolean> {
+  const result = await exec(
+    [
+      '--no-optional-locks',
+      '-c',
+      'core.fsmonitor=false',
+      '-c',
+      'core.splitIndex=false',
+      'update-index',
+      '--no-split-index',
+    ],
+    data.snapshot.repositoryPath,
+    {
+      env: {
+        ...getLocalGitEnvironment(),
+        GIT_INDEX_FILE: targetIndexPath,
+      },
+      encoding: 'buffer',
+    }
+  )
+  return result.exitCode === 0
+}
+
 export async function verifyIndex(
   data: IAssistedCommitData,
   expected: IIndexState = data.originalIndex
 ): Promise<void> {
-  if (!indexStatesEqual(expected, await readIndexState(data.indexPath))) {
+  if (
+    !(await indexStatesEquivalent(
+      data,
+      expected,
+      await readIndexState(data.indexPath)
+    ))
+  ) {
     throw new AssistedCommitError(
       'index-changed',
       'The real Git index changed during the assisted commit run'
@@ -221,7 +489,8 @@ export function validateSelectedPath(path: string): void {
   ) {
     throw new AssistedCommitError(
       'unsafe-selection',
-      `Unsafe repository-relative selected path: ${JSON.stringify(path)}`
+      `Unsafe repository-relative selected path: ${JSON.stringify(path)}`,
+      { diagnostic: 'selection-or-file' }
     )
   }
 }
@@ -274,7 +543,8 @@ export async function readSelectedFileState(
   if (!before.isFile() && !before.isSymbolicLink()) {
     throw new AssistedCommitError(
       'unsafe-selection',
-      `Selected path is not a regular file or symlink: ${JSON.stringify(path)}`
+      `Selected path is not a regular file or symlink: ${JSON.stringify(path)}`,
+      { diagnostic: 'selection-or-file' }
     )
   }
   const bytes = before.isSymbolicLink()
@@ -472,7 +742,8 @@ export async function initializePrivateRepository(
     ) {
       throw new AssistedCommitError(
         'unsafe-selection',
-        `Cannot snapshot Git configuration key: ${JSON.stringify(key)}`
+        `Cannot snapshot Git configuration key: ${JSON.stringify(key)}`,
+        { diagnostic: 'repo-or-config' }
       )
     }
     text += `[${section}${
@@ -523,7 +794,8 @@ export async function initializePrivateRepository(
     if (target === undefined || !ref.startsWith('refs/')) {
       throw new AssistedCommitError(
         'unsafe-selection',
-        'Cannot snapshot malformed Git references'
+        'Cannot snapshot malformed Git references',
+        { diagnostic: 'repo-or-config' }
       )
     }
     const perWorktree = [
@@ -585,7 +857,10 @@ export async function initializePrivateRepository(
         throw new AssistedCommitError(
           'unsafe-selection',
           `Could not capture Git attribute source ${source}`,
-          { cause: new Error(result.stderr || result.stdout) }
+          {
+            cause: new Error(result.stderr || result.stdout),
+            diagnostic: 'repo-or-config',
+          }
         )
       }
       continue
@@ -661,9 +936,17 @@ export async function readTreeEntry(
     records[0].slice(tab + 1) !== path ||
     type !== 'blob'
   ) {
+    const isSubmodule =
+      records.length === 1 &&
+      tab !== -1 &&
+      records[0].slice(tab + 1) === path &&
+      type === 'commit'
     throw new AssistedCommitError(
       'unsafe-selection',
-      `Selected trees or submodules are not supported: ${JSON.stringify(path)}`
+      `Selected trees or submodules are not supported: ${JSON.stringify(path)}`,
+      {
+        diagnostic: isSubmodule ? 'submodule-or-conflict' : 'selection-or-file',
+      }
     )
   }
   return { path, mode, sha }
@@ -798,14 +1081,32 @@ export type IOwnedIndexLock = IOwnedFileLock
 
 export async function lockIndex(
   data: IAssistedCommitData,
-  onOwnershipAcquired?: (lease: IOwnedFileLease) => void
+  onOwnershipAcquired?: (lease: IOwnedFileLease) => void,
+  signal?: AbortSignal
 ): Promise<IOwnedIndexLock> {
   const path = `${data.indexPath}.lock`
-  return acquireOwnedFileLock(
-    path,
-    data.originalIndex.mode,
-    onOwnershipAcquired
-  )
+  if (signal?.aborted) {
+    throw new AssistedCommitError(
+      'cancelled',
+      'The assisted commit run was cancelled'
+    )
+  }
+  try {
+    return await acquireOwnedFileLock(
+      path,
+      data.originalIndex.mode,
+      onOwnershipAcquired,
+      { timeoutMs: indexLockRetryTimeoutMs, signal }
+    )
+  } catch (error) {
+    if (signal?.aborted) {
+      throw new AssistedCommitError(
+        'cancelled',
+        'The assisted commit run was cancelled'
+      )
+    }
+    throw error
+  }
 }
 
 async function verifyOwnedLock(lock: IOwnedIndexLock): Promise<void> {
@@ -893,7 +1194,8 @@ export async function ensureNoRepositoryOperation(
   ) {
     throw new AssistedCommitError(
       'unsafe-selection',
-      'Assisted commits do not support replacement refs or grafted history'
+      'Assisted commits do not support replacement refs or grafted history',
+      { diagnostic: 'repo-or-config' }
     )
   }
   for (const name of [
@@ -908,7 +1210,8 @@ export async function ensureNoRepositoryOperation(
     if ((await optionalStat(await gitPath(repository, name))) !== null) {
       throw new AssistedCommitError(
         'unsafe-selection',
-        `Cannot create assisted commits during a Git operation (${name})`
+        `Cannot create assisted commits during a Git operation (${name})`,
+        { diagnostic: 'submodule-or-conflict' }
       )
     }
   }
@@ -920,7 +1223,8 @@ export async function ensureNoRepositoryOperation(
   if (conflicts.stdout.length > 0) {
     throw new AssistedCommitError(
       'unsafe-selection',
-      'The real index contains unresolved conflicts'
+      'The real index contains unresolved conflicts',
+      { diagnostic: 'submodule-or-conflict' }
     )
   }
 }

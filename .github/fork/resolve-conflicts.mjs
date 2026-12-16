@@ -15,6 +15,9 @@
 // - A conflict where one side only added lines before or after lines the
 //   other side changed keeps the change and the additions. Typically a
 //   dependency upgraded next to one this fork added.
+// - A conflict where both sides changed lines the same way, then each added
+//   lines after them, keeps the change and both additions. Typically two
+//   dependencies added at the end of the same list in package.json.
 // - The other conflicts of Markdown files keep our text: documentation
 //   doesn't affect the app, and this fork's documentation is its own.
 //
@@ -225,12 +228,52 @@ function keepChangeAndAdditions({ ours, base, theirs }) {
   return null
 }
 
+const withoutCarriageReturn = line => line.replace(/\r$/, '')
+
+/**
+ * Both sides changed the original lines the same way, then each added lines
+ * after them: keep the change once, and both additions, ours first. Typically
+ * two dependencies added at the end of the same JSON list, where each side
+ * added a comma after the list's last entry: one is put back between the two
+ * additions.
+ */
+function keepSameChangeAndAdditions({ ours, base, theirs }) {
+  const count = base.length
+  if (ours.length <= count || theirs.length <= count) {
+    return null
+  }
+  const changed = ours.slice(0, count)
+  if (!sameLines(changed, theirs.slice(0, count))) {
+    return null
+  }
+
+  const ourAdditions = [...ours.slice(count)]
+  const theirAdditions = theirs.slice(count)
+
+  // In a list separated by commas, our last addition now has an entry after it
+  const last = withoutCarriageReturn(ourAdditions[ourAdditions.length - 1])
+  const isCommaList = withoutCarriageReturn(changed[count - 1]).endsWith(',')
+  if (isCommaList && !last.trimEnd().endsWith(',')) {
+    const original = ourAdditions[ourAdditions.length - 1]
+    const carriageReturn = original.endsWith('\r') ? '\r' : ''
+    ourAdditions[
+      ourAdditions.length - 1
+    ] = `${last.trimEnd()},${carriageReturn}`
+  }
+
+  return [...changed, ...ourAdditions, ...theirAdditions]
+}
+
 /** How to resolve a conflict, or null when a person has to. */
 function resolveConflict(conflict, markdown) {
   if (conflict.base.length === 0) {
     return keepBothAdditions(conflict)
   }
-  return keepChangeAndAdditions(conflict) ?? (markdown ? conflict.ours : null)
+  return (
+    keepChangeAndAdditions(conflict) ??
+    keepSameChangeAndAdditions(conflict) ??
+    (markdown ? conflict.ours : null)
+  )
 }
 
 /** Resolves a text file's conflicts, or returns why it can't. */

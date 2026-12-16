@@ -75,8 +75,12 @@ describe('Copilot response schemas', () => {
     }
   })
 
-  it('only permits commit plans or whole-selection messages inside an object root', () => {
+  it('only permits commit plans or whole-selection messages inside an object root without unions', () => {
     const validate = ajv.compile(CopilotAssistedCommitResponseSchema)
+    assert.ok(
+      !JSON.stringify(CopilotAssistedCommitResponseSchema).includes('"anyOf"'),
+      'Assisted commit schema must stay flat without anyOf unions for Anthropic grammar reliability'
+    )
     const plan = {
       ...wholeSelectionResponse(),
       commits: [
@@ -87,35 +91,80 @@ describe('Copilot response schemas', () => {
         },
       ],
     }
-    for (const result of [
-      plan,
+    const planWire = {
+      ...plan,
+      commits: plan.commits.map(commit => ({ ...commit, partialChanges: [] })),
+      title: '',
+      description: '',
+    }
+    const uncertain = {
+      kind: 'uncertain-boundaries' as const,
+      snapshotId: syntheticAnalysis.snapshotId,
+      title: 'Update all selected changes',
+      description: '',
+    }
+    for (const { wire, expected } of [
       {
-        kind: 'uncertain-boundaries',
-        snapshotId: syntheticAnalysis.snapshotId,
-        title: 'Update all selected changes',
-        description: '',
+        wire: planWire,
+        expected: plan,
+      },
+      {
+        wire: { ...uncertain, commits: [] },
+        expected: uncertain,
       },
     ]) {
-      assert.equal(validate({ result }), true, JSON.stringify(validate.errors))
+      assert.equal(
+        validate({ result: wire }),
+        true,
+        JSON.stringify(validate.errors)
+      )
       assert.deepEqual(
         parseCopilotAssistedCommitStructuredResponse(
           syntheticAnalysis,
-          JSON.stringify({ result })
+          JSON.stringify({ result: wire })
         ),
-        result
+        expected
       )
     }
     for (const malformed of [
       plan,
-      { result: { ...plan, kind: 'unknown' } },
-      { result: { ...plan, reason: 'extra field' } },
-      { result: { ...plan, commits: [{ title: 'Missing IDs' }] } },
-      { result: { ...plan, commits: 'not an array' } },
+      { result: { ...plan, title: '', description: '', kind: 'unknown' } },
+      {
+        result: {
+          ...plan,
+          title: '',
+          description: '',
+          reason: 'extra field',
+        },
+      },
+      {
+        result: {
+          ...plan,
+          title: '',
+          description: '',
+          commits: [{ title: 'Missing IDs' }],
+        },
+      },
+      {
+        result: {
+          ...plan,
+          title: '',
+          description: '',
+          commits: 'not an array',
+        },
+      },
       {
         result: {
           kind: 'unsafe',
           snapshotId: syntheticAnalysis.snapshotId,
           reason: 'Cannot safely describe selection',
+        },
+      },
+      {
+        result: {
+          ...plan,
+          title: 42,
+          description: '',
         },
       },
     ]) {
@@ -129,6 +178,19 @@ describe('Copilot response schemas', () => {
         assertPlanningError('invalid-response')
       )
     }
+    assert.throws(
+      () =>
+        parseCopilotAssistedCommitStructuredResponse(
+          syntheticAnalysis,
+          JSON.stringify({
+            result: {
+              ...uncertain,
+              commits: plan.commits,
+            },
+          })
+        ),
+      assertPlanningError('invalid-response')
+    )
   })
 
   it('requires string commit-message fields while permitting an empty body', () => {
@@ -212,12 +274,30 @@ describe('Copilot response schemas', () => {
       {
         kind: 'plan',
         snapshotId: 'stale-snapshot',
-        commits: [{ title: 'Update', description: '', changeIds: ['unknown'] }],
+        commits: [
+          {
+            title: 'Update',
+            description: '',
+            changeIds: ['unknown'],
+            partialChanges: [],
+          },
+        ],
+        title: '',
+        description: '',
       },
       {
         kind: 'plan',
         snapshotId: syntheticAnalysis.snapshotId,
-        commits: [{ title: 'Update', description: '', changeIds: [] }],
+        commits: [
+          {
+            title: 'Update',
+            description: '',
+            changeIds: [],
+            partialChanges: [],
+          },
+        ],
+        title: '',
+        description: '',
       },
     ]) {
       assert.equal(validate({ result }), true)

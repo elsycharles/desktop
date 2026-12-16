@@ -191,10 +191,12 @@ export async function executeAssistedCommitRun(
                           run.initialState.changesState.currentRepoRulesInfo.commitMessagePatterns.getRules(),
                         mode,
                         signal,
-                        onPlanningStarted: () =>
+                        onPlanningStarted: () => {
+                          run.metrics.setStage('planning')
                           run.metrics.once(
                             'copilotAssistedCommitPlanningStartedCount'
-                          ),
+                          )
+                        },
                       }
                     )
                   )
@@ -203,6 +205,12 @@ export async function executeAssistedCommitRun(
                 },
                 {
                   ...options,
+                  onProgress: progress => {
+                    if (progress.kind === 'validating') {
+                      run.metrics.setStage('validation')
+                    }
+                    return onProgress(progress)
+                  },
                   onPlanningProgress: progress =>
                     withoutRepositoryGitAccess(() => {
                       context.check(run)
@@ -224,6 +232,7 @@ export async function executeAssistedCommitRun(
         run.metrics.once('copilotAssistedCommitPlanValidatedCount')
         await validateAssistedCommitMessages(run, context, snapshot, checked)
         context.check(run)
+        run.metrics.setStage('execution')
         run.metrics.once('copilotAssistedCommitExecutionStartedCount')
         const result = await executeAssistedCommitPlan(snapshot, checked, {
           ...options,
@@ -360,9 +369,15 @@ export async function recordAssistedCommitStats(
     throw new Error('Completed assisted commit run has no validated plan')
   }
   for (const commit of plan.plan.commits) {
+    const partialIds = new Set(
+      (commit.partialChanges ?? []).map(partial => partial.changeId)
+    )
     const paths = new Set(
       snapshot.analysis.changes
-        .filter(change => commit.changeIds.includes(change.id))
+        .filter(
+          change =>
+            commit.changeIds.includes(change.id) || partialIds.has(change.id)
+        )
         .map(change => change.path)
     )
     const partialSelection = run.request.files.some(

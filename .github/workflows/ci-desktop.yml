@@ -19,9 +19,12 @@ concurrency:
   group: ci-desktop-${{ github.ref }}
   cancel-in-progress: true
 
+# The sync's pull requests (sync/* branches) are skipped: the sync checks the
+# merge itself, and its pull requests are about code that failed those checks.
 jobs:
   lint:
     name: Lint
+    if: ${{ !startsWith(github.head_ref, 'sync/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -40,6 +43,7 @@ jobs:
 
   build:
     name: Build
+    if: ${{ !startsWith(github.head_ref, 'sync/') }}
     uses: ./.github/workflows/build-desktop.yml
     with:
       ref: ${{ github.sha }}

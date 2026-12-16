@@ -23,13 +23,24 @@ name: Sync branch
 # the branch being updated may not have them yet.
 #
 # GITHUB_TOKEN can't push commits that change files in .github/workflows, which
-# upstream merges regularly do: the SYNC_TOKEN secret, a fine-grained personal
-# access token for this repository with read and write access to "Contents" and
-# "Workflows", is used to push. Pull requests are opened with GITHUB_TOKEN,
-# which needs "Allow GitHub Actions to create and approve pull requests" in the
-# repository's Actions settings, or else with SYNC_TOKEN, which then needs read
-# and write access to "Pull requests" too. If neither can, the run fails once,
-# with the details in its summary.
+# upstream merges regularly do. The sync pushes with, in this order:
+#
+# - a token of the sync GitHub App, which doesn't expire: create a GitHub App
+#   (Settings > Developer settings > GitHub Apps > New GitHub App, without a
+#   webhook) with read and write access to "Contents", "Workflows" and "Pull
+#   requests", install it on this repository, then save its App ID and a
+#   private key it generates in the SYNC_APP_ID and SYNC_APP_PRIVATE_KEY
+#   secrets;
+# - else the SYNC_TOKEN secret, a fine-grained personal access token for this
+#   repository with the same access, as long as it's valid;
+# - else GITHUB_TOKEN, which can push every merge that doesn't change workflows.
+#   A merge that does waits for a valid token: the run then fails once a day,
+#   with what to do in its summary, until there's one.
+#
+# Pull requests are opened with GITHUB_TOKEN, which needs "Allow GitHub Actions
+# to create and approve pull requests" in the repository's Actions settings, or
+# else with the token above. If neither can, the run fails once, with the
+# details in its summary.
 
 on:
   workflow_call:
@@ -58,6 +69,10 @@ on:
         description: Whether new commits were pushed to the target branch
         value: ${{ jobs.sync.outputs.updated }}
     secrets:
+      SYNC_APP_ID:
+        required: false
+      SYNC_APP_PRIVATE_KEY:
+        required: false
       SYNC_TOKEN:
         required: false
 
@@ -74,13 +89,60 @@ jobs:
       SOURCES: ${{ inputs.sources }}
       # Like the CI: unsigned builds of this fork
       RELEASE_CHANNEL: fork
+      HAS_SYNC_APP: ${{ secrets.SYNC_APP_ID != '' }}
     steps:
+      - name: Get a token from the sync GitHub App
+        id: app-token
+        if: env.HAS_SYNC_APP == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.SYNC_APP_ID }}
+          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+
+      - name: Choose the token to push with
+        id: token
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          DEFAULT_TOKEN: ${{ github.token }}
+        run: |
+          valid() {
+            curl -fsS -o /dev/null -H "Authorization: Bearer $1" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY"
+          }
+
+          if [ "$HAS_SYNC_APP" = "true" ] && [ -z "$APP_TOKEN" ]; then
+            echo "::warning::Couldn't get a token from the sync GitHub App: check the SYNC_APP_ID and SYNC_APP_PRIVATE_KEY secrets, and that the App is installed on this repository."
+          fi
+
+          if [ -n "$APP_TOKEN" ]; then
+            echo "Pushing with the sync GitHub App's token."
+            token=$APP_TOKEN
+            source=app
+          elif [ -n "$SYNC_TOKEN" ] && valid "$SYNC_TOKEN"; then
+            echo "Pushing with SYNC_TOKEN."
+            token=$SYNC_TOKEN
+            source=sync-token
+          else
+            if [ -n "$SYNC_TOKEN" ]; then
+              echo "::warning::The SYNC_TOKEN secret has expired or was revoked: merges that change upstream's workflows wait until it's renewed, or the sync GitHub App is set up (see sync-branch.yml)."
+            fi
+            echo "Pushing with GITHUB_TOKEN."
+            token=$DEFAULT_TOKEN
+            source=github-token
+          fi
+          {
+            echo "token=$token"
+            echo "source=$source"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Check out ${{ inputs.target-branch }}
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target-branch }}
           fetch-depth: 0
-          token: ${{ secrets.SYNC_TOKEN || github.token }}
+          token: ${{ steps.token.outputs.token }}
 
       - name: Configure Git
         run: |
@@ -112,7 +174,10 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/sync-reported
-          key: ${{ steps.merge.outputs.report-key }}
+          # A new token tries again right away
+          key:
+            ${{ steps.merge.outputs.report-key }}-${{ steps.token.outputs.source
+            }}
           lookup-only: true
 
       - name: Decide whether to check the merge
@@ -186,7 +251,7 @@ jobs:
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
-          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          SYNC_TOKEN: ${{ steps.token.outputs.token }}
           REPORTED: ${{ steps.reported.outputs.cache-hit == 'true' }}
           CHECKS: >-
             {
@@ -209,7 +274,46 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/sync-reported
-          key: ${{ steps.merge.outputs.report-key }}
+          # A new token tries again right away
+          key:
+            ${{ steps.merge.outputs.report-key }}-${{ steps.token.outputs.source
+            }}
+
+      # Without a token allowed to push changes to workflows, the merge waits:
+      # the run fails once a day, so that it doesn't go unnoticed
+      - name: Note the day
+        id: day
+        if: always() && steps.publish.outputs.token-needed == 'true'
+        run: |
+          echo "key=sync-token-needed-${TARGET_BRANCH}-$(date -u +%F)" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/sync-token-needed"
+          echo "$GITHUB_RUN_ID" > "$RUNNER_TEMP/sync-token-needed/run"
+
+      - name: Look for a run that failed for the token today
+        id: token-failed
+        if: always() && steps.publish.outputs.token-needed == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/sync-token-needed
+          key: ${{ steps.day.outputs.key }}
+          lookup-only: true
+
+      - name: Remember that a run failed for the token today
+        if: >-
+          always() && steps.publish.outputs.token-needed == 'true' &&
+          steps.token-failed.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/sync-token-needed
+          key: ${{ steps.day.outputs.key }}
+
+      - name: Fail for the token, once a day
+        if: >-
+          always() && steps.publish.outputs.token-needed == 'true' &&
+          steps.token-failed.outputs.cache-hit != 'true'
+        run: |
+          echo "::error::This merge changes upstream's workflows, which needs a valid SYNC_TOKEN or the sync GitHub App: see the run's summary."
+          exit 1
 
       - name: Fail if nobody could be told
         if: steps.publish.outputs.unreported == 'true'

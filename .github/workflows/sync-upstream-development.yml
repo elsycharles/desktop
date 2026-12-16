@@ -1,8 +1,9 @@
 name: Sync upstream development
 
 # Merges desktop/desktop's development into this fork's every hour. See
-# sync-branch.yml for how conflicts and failures are handled: the merge is
-# checked on macOS, the platform upstream tests on.
+# sync-branch.yml for how conflicts and failures are handled. The merge is
+# checked on Linux: GitHub's macOS runners are sometimes unavailable for hours,
+# and the Linux sync runs development's tests on Linux anyway.
 
 on:
   schedule:
@@ -72,6 +73,6 @@ jobs:
     with:
       target-branch: development
       sources: desktop/desktop development
-      check-runner: macos-15
+      check-runner: ubuntu-24.04
       retry: ${{ inputs.retry || false }}
     secrets: inherit

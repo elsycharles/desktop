@@ -58,11 +58,34 @@ function assertEvaluationPath(path: string): void {
   }
 }
 
+/**
+ * Resolve the Copilot integration ID for live evaluation sessions.
+ *
+ * Defaults to `copilot-desktop-dev`, but allows evaluation harnesses (such as
+ * GitHub Actions workflows authenticating with `github.token`) to opt into a
+ * different integration ID via `DESKTOP_EVAL_COPILOT_INTEGRATION_ID` without
+ * inheriting an ambient `GITHUB_COPILOT_INTEGRATION_ID`.
+ */
+export function getCopilotEvaluationIntegrationId(
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  return (
+    env.DESKTOP_EVAL_COPILOT_INTEGRATION_ID?.trim() || 'copilot-desktop-dev'
+  )
+}
+
+function resolveExplicitToken(): string | undefined {
+  return [
+    process.env.COPILOT_GITHUB_TOKEN,
+    process.env.GH_TOKEN,
+    process.env.GITHUB_TOKEN,
+  ]
+    .map(value => value?.trim())
+    .find((value): value is string => Boolean(value))
+}
+
 function explicitToken(): string {
-  const token =
-    process.env.COPILOT_GITHUB_TOKEN ??
-    process.env.GH_TOKEN ??
-    process.env.GITHUB_TOKEN
+  const token = resolveExplicitToken()
   if (!token) {
     throw new EvaluationRequestError(
       'Live evaluation requires COPILOT_GITHUB_TOKEN, GH_TOKEN, or GITHUB_TOKEN'
@@ -86,7 +109,7 @@ function createLiveClient(repositoryPath: string, home: string): CopilotClient {
         COPILOT_HOME: join(home, '.copilot'),
         XDG_CONFIG_HOME: join(home, '.config'),
       }),
-      GITHUB_COPILOT_INTEGRATION_ID: 'copilot-desktop',
+      GITHUB_COPILOT_INTEGRATION_ID: getCopilotEvaluationIntegrationId(),
     },
     gitHubToken: explicitToken(),
     useLoggedInUser: false,
@@ -155,18 +178,55 @@ function fixtureContent(
   if (response.type === 'plan') {
     return JSON.stringify({
       result: {
+        commits: response.groups.map(group => {
+          const partialChanges = (group.partialPaths ?? []).flatMap(partial => {
+            const matching = analysis.changes.filter(
+              change => change.path === partial.path
+            )
+            const targets =
+              partial.hunkIndex === undefined
+                ? matching
+                : matching[partial.hunkIndex] !== undefined
+                ? [matching[partial.hunkIndex]]
+                : []
+            if (targets.length === 0) {
+              throw new EvaluationRequestError(
+                partial.hunkIndex === undefined
+                  ? `Partial fixture path matched no changes: ${partial.path}`
+                  : `Partial fixture hunkIndex ${partial.hunkIndex} out of range for ${partial.path}`
+              )
+            }
+            return targets.map(change => ({
+              changeId: change.id,
+              lineRanges: partial.lineRanges.map(range => ({
+                from: range.start,
+                to: range.end,
+              })),
+            }))
+          })
+          const partialIds = new Set(partialChanges.map(p => p.changeId))
+          const changeIds =
+            group.paths === undefined && partialChanges.length > 0
+              ? []
+              : analysis.changes
+                  .filter(
+                    change =>
+                      !partialIds.has(change.id) &&
+                      (group.paths === undefined ||
+                        group.paths.includes(change.path))
+                  )
+                  .map(change => change.id)
+          return {
+            changeIds,
+            description: group.description ?? '',
+            partialChanges,
+            title: group.title,
+          }
+        }),
+        description: '',
         kind: 'plan',
         snapshotId: analysis.snapshotId,
-        commits: response.groups.map(group => ({
-          title: group.title,
-          description: group.description ?? '',
-          changeIds: analysis.changes
-            .filter(
-              change =>
-                group.paths === undefined || group.paths.includes(change.path)
-            )
-            .map(change => change.id),
-        })),
+        title: '',
       },
     })
   }
@@ -174,6 +234,7 @@ function fixtureContent(
     result: {
       kind: response.type,
       snapshotId: analysis.snapshotId,
+      commits: [],
       title: response.title,
       description: response.description ?? '',
     },
@@ -470,7 +531,7 @@ export async function runCopilotEvaluation(
                     return getCopilotPlanningClient(sdk, config =>
                       sdk.createSession({
                         ...config,
-                        clientName: 'github/desktop-evals:assisted-commit',
+                        clientName: 'github/desktop-evals/assisted-commit',
                         enableFileHooks: false,
                         enableConfigDiscovery: false,
                         enableSkills: false,
@@ -603,10 +664,7 @@ export async function runCopilotEvaluation(
     }
   }
   const message = failure instanceof Error ? failure.message : String(failure)
-  const token =
-    process.env.COPILOT_GITHUB_TOKEN ??
-    process.env.GH_TOKEN ??
-    process.env.GITHUB_TOKEN
+  const token = resolveExplicitToken()
   return {
     protocolVersion: 1,
     feature: 'assisted-commit',

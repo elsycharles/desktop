@@ -5,6 +5,7 @@ import { mkdir, readFile, writeFile } from 'fs/promises'
 import { CopilotClient } from '@github/copilot-sdk'
 import type { SessionConfig } from '@github/copilot-sdk'
 import {
+  getCopilotEvaluationIntegrationId,
   listCopilotEvaluationModels,
   runCopilotEvaluation,
 } from '../../src/lib/copilot-evaluation'
@@ -90,7 +91,20 @@ describe('Copilot evaluation adapter', () => {
       CopilotAssistedCommitResponseSchema
     )
     const raw: unknown = JSON.parse(result.turns[0].content ?? '')
-    assert.deepStrictEqual(raw, { result: result.response })
+    assert.deepStrictEqual(raw, {
+      result: {
+        ...result.response,
+        commits:
+          result.response?.kind === 'plan'
+            ? result.response.commits.map(commit => ({
+                ...commit,
+                partialChanges: commit.partialChanges ?? [],
+              }))
+            : [],
+        title: '',
+        description: '',
+      },
+    })
     assert.strictEqual(result.response?.kind, 'plan')
     assert.deepStrictEqual(result.validation, {
       kind: 'repository',
@@ -286,6 +300,104 @@ describe('Copilot evaluation adapter', () => {
     assert.strictEqual(timeout.turns.length, 0)
   })
 
+  it('resolves evaluation integration ID only from DESKTOP_EVAL_COPILOT_INTEGRATION_ID', async () => {
+    assert.strictEqual(
+      getCopilotEvaluationIntegrationId({}),
+      'copilot-desktop-dev'
+    )
+    assert.strictEqual(
+      getCopilotEvaluationIntegrationId({
+        GITHUB_COPILOT_INTEGRATION_ID: 'agentic-workflows',
+      }),
+      'copilot-desktop-dev'
+    )
+    assert.strictEqual(
+      getCopilotEvaluationIntegrationId({
+        DESKTOP_EVAL_COPILOT_INTEGRATION_ID: '   ',
+        GITHUB_COPILOT_INTEGRATION_ID: 'agentic-workflows',
+      }),
+      'copilot-desktop-dev'
+    )
+    assert.strictEqual(
+      getCopilotEvaluationIntegrationId({
+        DESKTOP_EVAL_COPILOT_INTEGRATION_ID: ' agentic-workflows ',
+      }),
+      'agentic-workflows'
+    )
+  })
+
+  it('skips empty token env vars when falling back to GITHUB_TOKEN', async t => {
+    const previous = {
+      COPILOT_GITHUB_TOKEN: process.env.COPILOT_GITHUB_TOKEN,
+      GH_TOKEN: process.env.GH_TOKEN,
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+    }
+    process.env.COPILOT_GITHUB_TOKEN = ''
+    process.env.GH_TOKEN = '   '
+    process.env.GITHUB_TOKEN = 'synthetic-fallback-token'
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) {
+          delete process.env[key]
+        } else {
+          process.env[key] = value
+        }
+      }
+    })
+    t.mock.method(CopilotClient.prototype, 'start', async () => {})
+    t.mock.method(CopilotClient.prototype, 'listModels', async () => [
+      { id: 'auto' },
+    ])
+    t.mock.method(CopilotClient.prototype, 'stop', async () => [])
+    const models = await listCopilotEvaluationModels()
+    assert.deepStrictEqual(models, ['auto'])
+  })
+
+  it('redacts normalized fallback and padded tokens in evaluation errors', async t => {
+    const previous = {
+      COPILOT_GITHUB_TOKEN: process.env.COPILOT_GITHUB_TOKEN,
+      GH_TOKEN: process.env.GH_TOKEN,
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+    }
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) {
+          delete process.env[key]
+        } else {
+          process.env[key] = value
+        }
+      }
+    })
+
+    process.env.COPILOT_GITHUB_TOKEN = ''
+    process.env.GH_TOKEN = '   '
+    process.env.GITHUB_TOKEN = '  synthetic-fallback-secret  '
+    const fallbackResult = await runCopilotEvaluation(
+      request({
+        ...repository,
+        selection: [{ path: '../synthetic-fallback-secret' }],
+      })
+    )
+    assert.strictEqual(fallbackResult.status, 'error')
+    assert.ok(fallbackResult.error?.message.includes('[REDACTED]'))
+    assert.ok(
+      !fallbackResult.error?.message.includes('synthetic-fallback-secret')
+    )
+
+    process.env.COPILOT_GITHUB_TOKEN = '  synthetic-padded-secret  '
+    delete process.env.GH_TOKEN
+    delete process.env.GITHUB_TOKEN
+    const paddedResult = await runCopilotEvaluation(
+      request({
+        ...repository,
+        selection: [{ path: '../synthetic-padded-secret' }],
+      })
+    )
+    assert.strictEqual(paddedResult.status, 'error')
+    assert.ok(paddedResult.error?.message.includes('[REDACTED]'))
+    assert.ok(!paddedResult.error?.message.includes('synthetic-padded-secret'))
+  })
+
   it('cancels model preflight during startup without requesting model metadata', async t => {
     const previous = process.env.COPILOT_GITHUB_TOKEN
     process.env.COPILOT_GITHUB_TOKEN = 'synthetic-evaluation-token'
@@ -351,7 +463,7 @@ describe('Copilot evaluation adapter', () => {
     for (const call of createSession.mock.calls) {
       assert.strictEqual(
         call.arguments[0].clientName,
-        'github/desktop-evals:assisted-commit'
+        'github/desktop-evals/assisted-commit'
       )
     }
   })
@@ -582,6 +694,33 @@ describe('Copilot evaluation adapter', () => {
       )
       assert.strictEqual(result.error?.code, 'invalid-request')
       assert.strictEqual(result.turns.length, 0)
+    }
+  })
+
+  it('rejects unmatched partialPaths selectors instead of falling back to whole selection', async () => {
+    for (const partialPath of [
+      { path: 'missing.txt', lineRanges: [{ start: 1, end: 1 }] },
+      { path: 'file.txt', hunkIndex: 99, lineRanges: [{ start: 1, end: 1 }] },
+    ]) {
+      const result = await runCopilotEvaluation({
+        ...request(repository),
+        transport: {
+          kind: 'fixture',
+          responses: [
+            {
+              type: 'plan',
+              groups: [
+                {
+                  title: 'Partial split',
+                  partialPaths: [partialPath],
+                },
+              ],
+            },
+          ],
+        },
+      })
+      assert.strictEqual(result.status, 'error')
+      assert.strictEqual(result.error?.code, 'invalid-request')
     }
   })
 })

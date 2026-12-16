@@ -2,6 +2,7 @@ import { storePushAfterCommit } from './helpers/commit-push-storage'
 import { verifyRepositoryGitSpawnFence } from '../git/repository-operation'
 import { AssistedCommitCoordinator } from '../assisted-commit/coordinator'
 import { recordAssistedCommitMetric } from '../assisted-commit/metrics'
+import { createExternalAuthorshipManager } from '../external-authorship'
 import { getStatus } from '../git/status'
 import * as Path from 'path'
 import {
@@ -643,6 +644,18 @@ export const showChangesFilterDefault = true
 export class AppStore extends TypedBaseStore<IAppState> {
   private readonly gitStoreCache: GitStoreCache
   private readonly assistedCommits: AssistedCommitCoordinator
+  private externalAuthorshipReady = false
+  private readonly externalAuthorship = createExternalAuthorshipManager(
+    localStorage,
+    () => ({
+      settings: this.accountsStore.getCommitIdentitySettings(),
+      repositories: this.repositories,
+    })
+  )
+  private readonly externalAuthorshipUpdates = new WeakMap<
+    Promise<void>,
+    Promise<void>
+  >()
 
   private accounts: ReadonlyArray<Account> = new Array<Account>()
   private repositories: ReadonlyArray<Repository> = new Array<Repository>()
@@ -1155,6 +1168,13 @@ export class AppStore extends TypedBaseStore<IAppState> {
         accounts.some(account => this.accountsStore.isRefreshable(account))
       )
       this.assistedCommits.context.abortUnauthorized()
+      void this.assistedCommits.context
+        .refreshAvailability(
+          this.getRepositoriesForAssistedCommitAvailability()
+        )
+        .catch(error => {
+          log.warn('Failed to refresh assisted commit availability', error)
+        })
       this.syncCopilotModelsFromCache()
       this.syncCopilotQuotaSnapshotsFromCache()
       this.updateCopilotModelsForCurrentAccount()
@@ -1166,6 +1186,7 @@ export class AppStore extends TypedBaseStore<IAppState> {
       updateAccounts(endpointTokens)
 
       this.refreshSelectedRepositoryAfterAccountChange()
+      this.requestExternalAuthorshipUpdate()
 
       this.emitUpdate()
     })
@@ -2699,6 +2720,8 @@ export class AppStore extends TypedBaseStore<IAppState> {
 
     this.accounts = accounts
     this.setRepositories(repositories)
+    this.externalAuthorshipReady = true
+    this.requestExternalAuthorshipUpdate()
     this.statsStore.setUsesShortLivedToken(
       accounts.some(account => this.accountsStore.isRefreshable(account))
     )
@@ -4829,9 +4852,20 @@ export class AppStore extends TypedBaseStore<IAppState> {
   /** This shouldn't be called directly. See 'Dispatcher'. */
   public async _updateCommitIdentitySettings(
     mode: CommitIdentityMode,
-    edits: ReadonlyArray<ICommitIdentityEdit>
+    edits: ReadonlyArray<ICommitIdentityEdit>,
+    manageExternalApplications?: boolean
   ): Promise<void> {
-    this.accountsStore.updateCommitIdentitySettings(mode, edits)
+    const previous = this.accountsStore.getCommitIdentitySettings()
+    this.accountsStore.updateCommitIdentitySettings(
+      mode,
+      edits,
+      manageExternalApplications
+    )
+    await this.synchronizeExternalAuthorship({
+      applyGlobalConfig:
+        JSON.stringify(previous) !==
+        JSON.stringify(this.accountsStore.getCommitIdentitySettings()),
+    })
     if (this.selectedRepository instanceof Repository) {
       await this._refreshAuthor(this.selectedRepository)
     }
@@ -4850,6 +4884,9 @@ export class AppStore extends TypedBaseStore<IAppState> {
       this.accountsStore.updateCommitIdentitySettings('desktop', [
         { endpoint: identity.endpoint, login: identity.login, email },
       ])
+      await this.synchronizeExternalAuthorship({
+        applyGlobalConfig: identity.email !== email,
+      })
     }
     await this._refreshAuthor(repository)
   }
@@ -5005,6 +5042,19 @@ export class AppStore extends TypedBaseStore<IAppState> {
 
   /** This shouldn't be called directly. See `Dispatcher`. */
   public async _showFoldout(foldout: Foldout): Promise<void> {
+    if (
+      (foldout.type === FoldoutType.Branch ||
+        foldout.type === FoldoutType.Worktree) &&
+      this.selectedRepository instanceof Repository &&
+      (isAssistedCommitRepositoryLocked(
+        this.repositoryStateCache.get(this.selectedRepository).changesState
+          .assistedCommit
+      ) ||
+        isRepositoryAffectedByAssistedCommit(this.selectedRepository.path))
+    ) {
+      return
+    }
+
     this.currentFoldout = foldout
 
     // Showing the worktree foldout makes the worktree dropdown visible even
@@ -5649,6 +5699,39 @@ export class AppStore extends TypedBaseStore<IAppState> {
     for (const repository of repositories) {
       this.adoptRepository(repository)
     }
+    this.requestExternalAuthorshipUpdate()
+  }
+
+  private requestExternalAuthorshipUpdate() {
+    if (!this.externalAuthorshipReady) {
+      return
+    }
+    void this.synchronizeExternalAuthorship({ retry: false })
+  }
+
+  private synchronizeExternalAuthorship({
+    retry = true,
+    applyGlobalConfig = false,
+  }: {
+    readonly retry?: boolean
+    readonly applyGlobalConfig?: boolean
+  } = {}): Promise<void> {
+    const update = this.externalAuthorship.synchronize({
+      retry,
+      applyGlobalConfig,
+    })
+    const existing = this.externalAuthorshipUpdates.get(update)
+    if (existing !== undefined) {
+      return existing
+    }
+    // Background publications and explicit saves can share one reconciliation.
+    // Report its failure once, without rejecting an already-persisted edit.
+    const handled = update.catch(error => {
+      log.error('Unable to synchronize external Git authorship', error)
+      this.emitError(error)
+    })
+    this.externalAuthorshipUpdates.set(update, handled)
+    return handled
   }
 
   /**
@@ -5675,6 +5758,12 @@ export class AppStore extends TypedBaseStore<IAppState> {
       return
     }
 
+    void this.assistedCommits.context
+      .refreshAvailability([repository])
+      .catch(error => {
+        log.warn('Failed to refresh assisted commit availability', error)
+      })
+
     if (this.repositoryStateCache.has(repository)) {
       this.repositoryStateCache.updateBranchesState(repository, () => ({
         openPullRequests: [],
@@ -5683,6 +5772,19 @@ export class AppStore extends TypedBaseStore<IAppState> {
       }))
       this.clearBranchProtectionState(repository)
     }
+  }
+
+  private getRepositoriesForAssistedCommitAvailability(): ReadonlyArray<Repository> {
+    const repositories = this.repositories.filter(
+      (r): r is Repository => r instanceof Repository
+    )
+    if (
+      this.selectedRepository instanceof Repository &&
+      !repositories.includes(this.selectedRepository)
+    ) {
+      repositories.push(this.selectedRepository)
+    }
+    return repositories
   }
 
   /**
@@ -9634,10 +9736,19 @@ export class AppStore extends TypedBaseStore<IAppState> {
     this.signInStore.beginSignInForAccount(endpoint, login, resultCallback)
   }
 
-  /** This shouldn't be called directly. See 'Dispatcher'. */
+  /**
+   * Assign an account to a repository, or clear its assignment.
+   *
+   * @param endpoint The endpoint of the account to assign. Required when
+   *                 assigning an account to a repository without a GitHub
+   *                 repository, and ignored otherwise.
+   *
+   * This shouldn't be called directly. See 'Dispatcher'.
+   */
   public async _updateRepositoryAccount(
     repository: Repository,
-    login: string | null
+    login: string | null,
+    endpoint?: string
   ): Promise<Repository> {
     const current = (await this.repositoriesStore.getAll()).find(
       r => r.id === repository.id
@@ -9651,24 +9762,26 @@ export class AppStore extends TypedBaseStore<IAppState> {
         'The repository changed while choosing its account. Please try again.'
       )
     }
-    const { gitHubRepository } = current
+    const accountEndpoint = current.gitHubRepository?.endpoint ?? endpoint
     if (
       login !== null &&
-      !this.accounts.some(
-        a =>
-          gitHubRepository !== null &&
-          isSameAccount(a, { endpoint: gitHubRepository.endpoint, login })
-      )
+      (accountEndpoint === undefined ||
+        !this.accounts.some(a =>
+          isSameAccount(a, { endpoint: accountEndpoint, login })
+        ))
     ) {
       throw new Error('The selected repository account is not signed in.')
     }
     const updated = await this.repositoriesStore.updateRepositoryAccount(
       current,
-      login
+      login,
+      accountEndpoint
     )
     this.adoptRepository(updated)
     this.setRepositories(await this.repositoriesStore.getAll())
+    const synchronization = this.synchronizeExternalAuthorship()
     this.updateRepositorySelectionAfterRepositoriesChanged()
+    await synchronization
     if (this.isSelectedRepository(updated)) {
       await this._refreshAuthor(updated)
     }
@@ -10328,8 +10441,9 @@ export class AppStore extends TypedBaseStore<IAppState> {
     // If we don't have a user association, it might be because we haven't yet
     // tried to associate the repository with a GitHub repository, or that
     // association is out of date. So try again before we bail on providing an
-    // authenticating user.
-    if (!account) {
+    // authenticating user. A repository without a GitHub repository may still
+    // have an assigned account, and may have gained a remote since.
+    if (!account || updatedRepository.gitHubRepository === null) {
       updatedRepository = await this.repositoryWithRefreshedGitHubRepository(
         repository
       )
