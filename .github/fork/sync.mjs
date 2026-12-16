@@ -395,10 +395,53 @@ function checkResults() {
   }
 }
 
+/**
+ * Runs git push, showing its output. Returns 'pushed', 'rejected', or
+ * 'needs-workflows' when GitHub refused it because it changes workflows, which
+ * only a token with the "Workflows" permission may push.
+ */
+function push(...args) {
+  const result = spawnSync('git', ['push', ...args], { encoding: 'utf8' })
+  process.stdout.write(result.stdout ?? '')
+  process.stderr.write(result.stderr ?? '')
+  if (result.status === 0) {
+    return 'pushed'
+  }
+  return /refusing to allow .* to create or update workflow/.test(
+    result.stderr ?? ''
+  )
+    ? 'needs-workflows'
+    : 'rejected'
+}
+
+/** Says what to do when the token can't push changes to workflows. */
+function reportMissingToken() {
+  setOutput('token-needed', 'true')
+  setOutput('remember', 'true')
+  summary(
+    [
+      '**This merge needs a token allowed to push changes to workflows.**',
+      '',
+      'It brings changes to upstream\'s GitHub Actions workflows, which GitHub only lets a token with the "Workflows" permission push, and the SYNC_TOKEN secret has expired, was revoked or isn\'t set.',
+      '',
+      "Renew SYNC_TOKEN, or set up the sync GitHub App, whose tokens don't expire: see .github/workflows/sync-branch.yml. The sync then carries on by itself.",
+    ].join('\n')
+  )
+  annotate(
+    'warning',
+    "This merge changes upstream's workflows, which needs a valid SYNC_TOKEN or the sync GitHub App: see the run's summary."
+  )
+}
+
+/** Pushes the merge: returns 'pushed', 'needs-workflows' or 'moved'. */
 function pushTarget(state) {
-  if (tryGit('push', 'origin', `HEAD:refs/heads/${target}`)) {
+  const result = push('origin', `HEAD:refs/heads/${target}`)
+  if (result === 'pushed') {
     summary(`Pushed ${short(state.head)} to ${target}.`)
-    return true
+    return 'pushed'
+  }
+  if (result === 'needs-workflows') {
+    return result
   }
   git('fetch', '--no-tags', 'origin', target)
   if (git('rev-parse', `origin/${target}`) !== state.before) {
@@ -407,7 +450,7 @@ function pushTarget(state) {
       'warning',
       `${target} changed while the merge was being checked: it will be merged again on the next run.`
     )
-    return false
+    return 'moved'
   }
   throw new Error(`Couldn't push to ${target}`)
 }
@@ -504,14 +547,16 @@ function reportProblem(problem, state, pr) {
     return true
   }
 
-  if (
-    !tryGit(
-      'push',
-      '--force',
-      'origin',
-      `${problem.head}:refs/heads/${syncBranch}`
-    )
-  ) {
+  const pushed = push(
+    '--force',
+    'origin',
+    `${problem.head}:refs/heads/${syncBranch}`
+  )
+  if (pushed === 'needs-workflows') {
+    reportMissingToken()
+    return true
+  }
+  if (pushed !== 'pushed') {
     throw new Error(`Couldn't push ${syncBranch}`)
   }
 
@@ -591,7 +636,13 @@ function publish() {
   let problem = null
 
   if (merged && checks.ran && checks.failed.length === 0) {
-    updated = pushTarget(state)
+    const pushed = pushTarget(state)
+    if (pushed === 'needs-workflows') {
+      setOutput('updated', 'false')
+      reportMissingToken()
+      return
+    }
+    updated = pushed === 'pushed'
   } else if (merged) {
     problem = {
       kind: 'checks',
