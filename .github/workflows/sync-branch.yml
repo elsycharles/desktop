@@ -100,6 +100,7 @@ jobs:
           app-id: ${{ secrets.SYNC_APP_ID }}
           private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
 
+      # Says which token in a notice, which shows on the run's page
       - name: Choose the token to push with
         id: token
         env:
@@ -117,18 +118,18 @@ jobs:
           fi
 
           if [ -n "$APP_TOKEN" ]; then
-            echo "Pushing with the sync GitHub App's token."
+            echo "::notice::Pushing with the sync GitHub App's token."
             token=$APP_TOKEN
             source=app
           elif [ -n "$SYNC_TOKEN" ] && valid "$SYNC_TOKEN"; then
-            echo "Pushing with SYNC_TOKEN."
+            echo "::notice::Pushing with SYNC_TOKEN."
             token=$SYNC_TOKEN
             source=sync-token
           else
             if [ -n "$SYNC_TOKEN" ]; then
               echo "::warning::The SYNC_TOKEN secret has expired or was revoked: merges that change upstream's workflows wait until it's renewed, or the sync GitHub App is set up (see sync-branch.yml)."
             fi
-            echo "Pushing with GITHUB_TOKEN."
+            echo "::notice::Pushing with GITHUB_TOKEN."
             token=$DEFAULT_TOKEN
             source=github-token
           fi
